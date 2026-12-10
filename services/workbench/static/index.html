@@ -54,6 +54,11 @@
       <div class="stat-value"><span id="stLiveVols">0</span> / <span id="stDelVols">0</span></div>
       <div class="stat-sub">全局递增卷号，删除不复用</div>
     </div>
+    <div class="card stat">
+      <div class="stat-label">WAL 检查点 / 未关读快照（活动库）</div>
+      <div class="stat-value">CP <span id="stCpSeq">—</span> · SNAP <span id="stOpenSnaps">—</span></div>
+      <div class="stat-sub" id="stWalDetail">WAL — 条 / — 字节</div>
+    </div>
   </section>
 
   <div class="grid-2">
@@ -92,9 +97,78 @@
         <button id="btnVerify" class="btn btn-primary">立即核对</button>
       </div>
       <div id="verifyResult" class="verify-empty">点击“立即核对”，将拉取压测端全部确认回执，
-        与活动库请求日志、卷/池状态逐项比对，并独立重算容量不变量。</div>
+        与活动库请求日志、卷/池状态逐项比对，并独立重算容量不变量（含多卷批事务回执）。</div>
     </section>
   </div>
+
+  <!-- 多卷批事务 -->
+  <section class="panel" id="batchPanel">
+    <div class="panel-head">
+      <h2>📦 多卷批事务（主机切换联动多块跨池 LUN · 原子提交）</h2>
+      <span class="hint-inline">一个批请求号按序执行多步建卷/调容/绑解/删卷；后步可用 <code>{"$ref":"步号.字段"}</code> 承接前步新卷号/版号与释放余量；<b style="color:#86efac">全过才作单笔落盘返各步回执</b>，任一步失败整体回滚并报步号与原因</span>
+    </div>
+    <div class="batch-toolbar">
+      <label class="batch-id-label">批请求号
+        <input id="batchId" type="text" class="mini-input" placeholder="留空自动生成">
+      </label>
+      <select id="batchPreset" class="sel">
+        <option value="">— 载入示例模板 —</option>
+        <option value="lifecycle">链式全生命周期（建→缩→绑→解→删，$ref 承接）</option>
+        <option value="switch">跨池多卷主机切换（两卷原子改绑新主机）</option>
+        <option value="handoff">删卷释放 → 同池重建（余量同批承接）</option>
+        <option value="atomicfail">原子失败演示（第 2 步超池余量）</option>
+      </select>
+      <button id="btnBatchAdd" class="btn btn-ghost btn-sm" type="button">＋ 增加步骤</button>
+      <button id="btnBatchRun" class="btn btn-primary" type="button">执行批事务</button>
+      <button id="btnBatchJsonToggle" class="btn btn-ghost btn-sm" type="button">JSON 编辑</button>
+    </div>
+    <div id="batchSteps" class="batch-steps"></div>
+    <div id="batchJsonWrap" class="batch-json-wrap" hidden>
+      <textarea id="batchJson" class="json-editor" spellcheck="false"></textarea>
+      <div class="btn-row" style="margin-top:8px">
+        <button id="btnBatchRunJson" class="btn btn-primary btn-sm" type="button">按 JSON 执行批事务</button>
+        <span class="hint-inline">JSON 顶层需含 request_id 与 steps；引用写法如 {"$ref":"0.volume_id"}</span>
+      </div>
+    </div>
+    <div id="batchResult" class="batch-result"></div>
+  </section>
+
+  <!-- 读快照 + WAL 检查点 -->
+  <section class="panel" id="snapPanel">
+    <div class="panel-head">
+      <h2>📷 定格读快照 与 WAL 检查点截断</h2>
+      <div class="btn-row">
+        <button id="btnSnapOpen" class="btn btn-primary btn-sm" type="button">打开读快照（定格序号，快照号自 1 递增）</button>
+        <button id="btnCheckpoint" class="btn btn-warn btn-sm" type="button">执行检查点 · 截断旧 WAL</button>
+        <button id="btnWalRefresh" class="btn btn-ghost btn-sm" type="button">刷新 WAL 统计</button>
+      </div>
+    </div>
+    <div id="walStats" class="wal-stats"></div>
+    <div class="snap-controls">
+      <label>快照号
+        <input id="snapId" type="number" min="1" step="1" class="mini-input" style="width:96px">
+      </label>
+      <label>每页卷数
+        <input id="snapLimit" type="number" min="1" max="2000" step="1" value="20" class="mini-input" style="width:84px">
+      </label>
+      <button id="btnSnapLoad" class="btn btn-blue-sm btn-sm" type="button">按卷号游标查询</button>
+      <button id="btnSnapFirst" class="btn btn-ghost btn-sm" type="button">首页（cursor=0）</button>
+      <button id="btnSnapNext" class="btn btn-ghost btn-sm" type="button">下一页</button>
+      <button id="btnSnapClose" class="btn btn-danger-sm btn-sm" type="button">关闭快照（关闭后拒读）</button>
+    </div>
+    <div id="snapMeta" class="hint-inline" style="margin:8px 0"></div>
+    <div class="table-wrap">
+      <table class="vol-table snap-table">
+        <thead>
+          <tr><th>卷号游标</th><th>存储池</th><th>容量 MiB</th><th>定格版号</th><th>绑定主机</th><th>定格状态</th></tr>
+        </thead>
+        <tbody id="snapTbody">
+          <tr><td colspan="6" class="table-empty">尚未打开快照；打开后可按卷号游标分页查看当时池卷状态（不受并发写与 WAL 截断影响）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div id="snapPageMeta" class="hint-inline" style="margin-top:6px"></div>
+  </section>
 
   <!-- 池容量 -->
   <section class="panel">

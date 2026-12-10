@@ -64,6 +64,11 @@ def new_stats():
         "by_op": {}, "by_code": {},
         "resend_sent": 0, "resend_ok": 0, "resend_mismatch": 0,
         "conflict_probes": 0, "conflict_expected": 0,
+        # 多卷批事务
+        "batch_sent": 0, "batch_ok": 0, "batch_reject": 0,
+        "batch_resend_sent": 0, "batch_resend_ok": 0,
+        "batch_resend_mismatch": 0,
+        "batch_conflict_probes": 0, "batch_conflict_expected": 0,
     }
 
 
@@ -100,14 +105,15 @@ def add_record(rec):
 # HTTP 发送（带同号重试）
 # --------------------------------------------------------------------------- #
 
-def send_write(body, max_attempts=3, timeout=20):
-    """返回 (status, resp_obj, attempts)。传输层彻底失败时 status=0。"""
+def send_path(path, body, max_attempts=3, timeout=20):
+    """向工作台某路径 POST JSON（带同号重试）。返回 (status, resp_obj, attempts)。
+    传输层彻底失败时 status=0。重试使用同一请求体/请求号，幂等兜底。"""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     last_status = 0
     last_resp = None
     for attempt in range(1, max_attempts + 1):
         req = urllib.request.Request(
-            WORKBENCH_URL + "/api/write", data=data, method="POST",
+            WORKBENCH_URL + path, data=data, method="POST",
             headers={"Content-Type": "application/json; charset=utf-8",
                      "Accept": "application/json"})
         try:
@@ -133,6 +139,14 @@ def send_write(body, max_attempts=3, timeout=20):
                 bump("retries")
                 time.sleep(min(0.2 * attempt, 1.0))
     return last_status, last_resp, max_attempts
+
+
+def send_write(body, max_attempts=3, timeout=20):
+    return send_path("/api/write", body, max_attempts=max_attempts, timeout=timeout)
+
+
+def send_batch(body, max_attempts=3, timeout=30):
+    return send_path("/api/batch", body, max_attempts=max_attempts, timeout=timeout)
 
 
 def get_json(path, timeout=10):
@@ -161,11 +175,16 @@ class Worker(threading.Thread):
         self.counter = 0
         self.board = {}   # volume_id -> {pool, size, ver, host}
         self.history = []  # [(body, status, resp)] 可用于重送/冲突探测
+        self.batch_history = []  # [(body, status, resp)] 已成功批事务，供批重送/冲突
         self.rng = random.Random(0x5EED + wid * 7919 + int(time.time()) % 100000)
 
     def rid(self):
         self.counter += 1
         return f"{RUN_ID}-w{self.wid}-{self.counter:06d}"
+
+    def brid(self):
+        self.counter += 1
+        return f"{RUN_ID}-w{self.wid}-batch-{self.counter:06d}"
 
     def record(self, kind, body, status, resp):
         code = outcome_code(status, resp)
@@ -348,6 +367,137 @@ class Worker(threading.Thread):
         if status == 409 and code == "REQUEST_CONFLICT":
             bump("conflict_expected")
 
+    # ---------------- 多卷批事务 ---------------- #
+
+    def record_batch(self, kind, body, status, resp):
+        """批事务回执同样进入报告记录，供 /api/verify 含批事务核对。"""
+        code = self.record(kind, body, status, resp)
+        bump("batch_sent")
+        if status == 200 and isinstance(resp, dict) and resp.get("ok"):
+            bump("batch_ok")
+        elif status == 0:
+            pass  # 传输失败已在 record 中计 transport_error_final
+        else:
+            bump("batch_reject")
+        return code
+
+    def do_batch_chain(self):
+        """
+        一个批内完成 建卷 -> 缩容（必不超余量）-> 绑定 -> 解绑 -> 删除，
+        后步全部用 $ref 承接前步回执的卷号/版号，验证链式新状态。
+        若首步建卷因池满被拒，整批原子失败（步号=1），同样是有效回执。
+        """
+        pool = self.rng.choices(POOLS, weights=[3, 2, 2], k=1)[0]
+        create_size = self.rng.choice([32, 64, 64, 128, 256])
+        shrink = max(16, create_size // 2)  # 缩容永远允许
+        bid = self.brid()
+        tag = f"{int(time.time() * 1000) % 1000000}"
+        body = {
+            "request_id": bid, "op": "batch",
+            "steps": [
+                {"op": "create", "pool": pool, "size_mib": create_size},
+                {"op": "resize",
+                 "volume_id": {"$ref": "0.volume_id"},
+                 "version": {"$ref": "0.version"},
+                 "size_mib": shrink},
+                {"op": "bind",
+                 "volume_id": {"$ref": "0.volume_id"},
+                 "version": {"$ref": "1.version"},
+                 "host": f"batch-w{self.wid}-{tag}"},
+                {"op": "unbind",
+                 "volume_id": {"$ref": "0.volume_id"},
+                 "version": {"$ref": "2.version"}},
+                {"op": "delete",
+                 "volume_id": {"$ref": "0.volume_id"},
+                 "version": {"$ref": "3.version"}},
+            ],
+        }
+        status, resp, _ = send_batch(body)
+        code = self.record_batch("batch", body, status, resp)
+        if status == 200 and isinstance(resp, dict) and resp.get("ok"):
+            self.batch_history.append((body, status, resp))
+        # 失败批不落库、不占号；无需同步 self.board（链上卷本就不纳入自持板）
+        return code
+
+    def do_batch_switch(self):
+        """
+        主机切换联动多块（尽量跨池）LUN：一个原子批内把自持板上的
+        至多两块卷先解绑（若已绑）再改绑到同一台新主机。
+        版本号取自 worker 自持板（这些卷只有本 worker 操作）。
+        """
+        if len(self.board) < 2:
+            self.do_batch_chain()
+            return
+        vols = list(self.board.values())
+        # 尽量挑不同池的两块，体现跨池联动
+        by_pool = {}
+        for v in vols:
+            by_pool.setdefault(v["pool"], []).append(v)
+        chosen = []
+        for pool_v in by_pool.values():
+            chosen.append(self.rng.choice(pool_v))
+            if len(chosen) == 2:
+                break
+        while len(chosen) < 2:
+            chosen.append(self.rng.choice(vols))
+        host = f"switch-w{self.wid}-{int(time.time() * 1000) % 1000000}"
+        steps = []
+        touched = []
+        for vol in chosen[:2]:
+            vid = self._vid_of(vol)
+            ver = vol["ver"]
+            touched.append((vid, vol))
+            if vol["host"] is not None:
+                steps.append({"op": "unbind", "volume_id": vid, "version": ver})
+                ver += 1  # 解绑成功后版号 +1
+            steps.append({"op": "bind", "volume_id": vid, "version": ver,
+                          "host": host})
+        bid = self.brid()
+        body = {"request_id": bid, "op": "batch", "steps": steps}
+        status, resp, _ = send_batch(body)
+        self.record_batch("batch", body, status, resp)
+        if status == 200 and isinstance(resp, dict) and resp.get("ok"):
+            self.batch_history.append((body, status, resp))
+            for vid, vol in touched:
+                self.sync(vol)  # 以库内回执后的最新版号/主机回填自持板
+
+    def do_batch_resend(self):
+        if not self.batch_history:
+            self.do_batch_chain()
+            return
+        body, orig_status, orig_resp = self.rng.choice(self.batch_history)
+        status, resp, _ = send_batch(body)  # 同批号同参：应返首次批回执
+        self.record("batch_resend", body, status, resp)
+        bump("batch_resend_sent")
+        if status == orig_status and resp == orig_resp:
+            bump("batch_resend_ok")
+        else:
+            bump("batch_resend_mismatch")
+            add_record({"rid": body.get("request_id"),
+                        "kind": "batch_resend_mismatch", "op": "batch",
+                        "req": body, "status": status,
+                        "code": "BATCH_RESEND_MISMATCH", "resp": resp,
+                        "orig_status": orig_status, "orig_resp": orig_resp,
+                        "ts": round(time.time() - REPORT["started_at"], 3),
+                        "worker": self.wid})
+
+    def do_batch_conflict_probe(self):
+        if not self.batch_history:
+            self.do_batch_chain()
+            return
+        body, _, _ = self.rng.choice(self.batch_history)
+        mutated = json.loads(json.dumps(body))
+        # 同批号改参（给首步加探测字段）：必须在执行前被 REQUEST_CONFLICT 拒绝
+        if mutated.get("steps"):
+            mutated["steps"][0]["_conflict_probe"] = \
+                int(mutated["steps"][0].get("size_mib", 1)) + 1
+        status, resp, _ = send_batch(mutated)
+        self.record("batch_conflict", mutated, status, resp)
+        bump("batch_conflict_probes")
+        code = outcome_code(status, resp)
+        if status == 409 and code == "REQUEST_CONFLICT":
+            bump("batch_conflict_expected")
+
     def run(self):
         # 启动错峰，避免所有线程同一瞬间完全同构
         time.sleep(self.rng.uniform(0, 0.5))
@@ -365,6 +515,13 @@ class Worker(threading.Thread):
                     if bound:
                         choices += ["unbind"] * 2
                 choices += ["resend"] * 2 + ["conflict"] * 1
+                # 多卷批事务：链式全生命周期高频；跨池主机切换依赖自持卷板；
+                # 有成功批历史后加入批重送与批改参冲突探测
+                choices += ["batch_chain"] * 2
+                if self.board:
+                    choices += ["batch_switch"] * 1
+                if self.batch_history:
+                    choices += ["batch_resend"] * 2 + ["batch_conflict"] * 1
                 action = self.rng.choice(choices)
                 {
                     "create": self.do_create,
@@ -374,6 +531,10 @@ class Worker(threading.Thread):
                     "delete": self.do_delete,
                     "resend": self.do_resend,
                     "conflict": self.do_conflict_probe,
+                    "batch_chain": self.do_batch_chain,
+                    "batch_switch": self.do_batch_switch,
+                    "batch_resend": self.do_batch_resend,
+                    "batch_conflict": self.do_batch_conflict_probe,
                 }[action]()
             except Exception as exc:  # 单轮异常不应杀死 worker
                 bump("server_error")
@@ -468,7 +629,12 @@ def monitor():
               f"transport_final={s['transport_error_final']} "
               f"resend_ok={s['resend_ok']}/{s['resend_sent']} "
               f"resend_mismatch={s['resend_mismatch']} "
-              f"conflict={s['conflict_expected']}/{s['conflict_probes']}",
+              f"conflict={s['conflict_expected']}/{s['conflict_probes']} "
+              f"batch_ok={s['batch_ok']}/{s['batch_sent']} "
+              f"batch_reject={s['batch_reject']} "
+              f"batch_resend={s['batch_resend_ok']}/{s['batch_resend_sent']} "
+              f"batch_conflict={s['batch_conflict_expected']}/"
+              f"{s['batch_conflict_probes']}",
               flush=True)
         last = s["sends"]
 

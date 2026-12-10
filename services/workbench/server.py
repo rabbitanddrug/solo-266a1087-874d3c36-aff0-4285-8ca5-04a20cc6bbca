@@ -3,13 +3,20 @@
 """
 网页工作台（BFF + 换库编排）。
 
-  * 同源托管静态网页（管卷、池容量明细、活动库与耗时、换库进度、核对结果）；
-  * /api/write 把压测端与网页的写请求转发给“当前活动状态库”；
-  * 换库流程（后台线程）：预检新库 -> 清空新库 -> 分页拉取旧库 journal 并
-    用原 request_id 重放到新库（幂等）-> 追平 -> 在写闸门内做最后排空、
-    状态指纹比对、原子切换活动指针 -> 持久化 active；
+  * 同源托管静态网页（管卷、多卷批事务、定格读快照、WAL 检查点、
+    池容量明细、活动库与耗时、换库进度、核对结果）；
+  * /api/write 把单步写请求转发给“当前活动状态库”（保持原幂等/冲突语义）；
+  * /api/batch 把多卷批事务转发给活动库（批内原子、$ref 链式承接）；
+  * /api/snapshots* 代理定格读快照的打开/游标分页/关闭；
+  * /api/admin/checkpoint 与 /api/admin/wal 代理 WAL 检查点截断与统计；
+  * 换库流程（后台线程）：预检新库 -> 清空新库 -> 若旧库有检查点则先恢复
+    检查点基线 -> 分页拉取旧库 journal 并按条目类型用原请求体重放到新库
+    （单步走 /api/write、批事务走 /api/batch，均天然幂等）-> 追平 ->
+    在写闸门内最后排空、迁移未关读快照（含定格视图，新库仍可读可关）、
+    比对新旧状态指纹 -> 原子切换活动指针并持久化 active；
   * 新库不可达 / 中途取消 / 迁移出错：活动库始终留用旧库；
-  * /api/verify 拉取压测端确认回执与活动库内状态，逐项核对并校验容量不变量。
+  * /api/verify 拉取压测端确认回执与活动库内状态，逐项核对（含批事务
+    成功回执逐字段比对与原子失败批的步号/原因形状）并校验容量不变量。
 
 仅使用 Python 标准库。
 """
@@ -147,6 +154,34 @@ def set_active(name):
     persist_active(name)
 
 
+def fetch_wal_stats(url, timeout=2.5):
+    """取状态库 WAL/快照检查点统计；不可达返回 None。"""
+    try:
+        st, obj = http_json("GET", f"{url}/api/admin/wal", timeout=timeout)
+        if st == 200 and isinstance(obj, dict) and obj.get("ok"):
+            return {k: obj.get(k) for k in (
+                "seq", "checkpoint_seq", "wal_entries", "wal_bytes",
+                "open_snapshots", "snapshot_counter")}
+    except Exception:
+        return None
+    return None
+
+
+def replay_journal_entry(new_url, entry):
+    """
+    把旧库一条 journal 条目用【原始请求体】重放到新库。
+    批事务条目（kind=batch 或体含 steps）走 /api/batch，其余走 /api/write。
+    返回 (status, resp)；5xx/INTERNAL 视为迁移故障。
+    """
+    body = entry.get("request") or {}
+    is_batch = (entry.get("kind") == "batch"
+                or (isinstance(body, dict)
+                    and (body.get("op") == "batch"
+                         or isinstance(body.get("steps"), list))))
+    path = "/api/batch" if is_batch else "/api/write"
+    return http_json("POST", f"{new_url}{path}", body=body, timeout=20)
+
+
 class SwitchController:
     def __init__(self):
         self.lock = threading.Lock()
@@ -158,6 +193,8 @@ class SwitchController:
             "phase": None,           # checking|resetting|replaying|cutover|done
             "replayed": 0,
             "total": 0,
+            "base_seq": 0,           # 旧库检查点基线 seq（restore 进新库）
+            "snapshots_transferred": 0,
             "message": "尚未发起换库",
             "error": None,
             "started_at": None,
@@ -188,7 +225,9 @@ class SwitchController:
             self.cancel_event = threading.Event()
             self.state.update({
                 "status": "running", "target": target, "phase": "checking",
-                "replayed": 0, "total": 0, "message": "准备换库",
+                "replayed": 0, "total": 0, "base_seq": 0,
+                "snapshots_transferred": 0,
+                "message": "准备换库",
                 "error": None, "started_at": time.time(),
                 "finished_at": None, "elapsed_ms": None, "log": [],
             })
@@ -228,18 +267,22 @@ class SwitchController:
                 (self.state["finished_at"] - self.state["started_at"]) * 1000)
         self._log("换库已取消，活动库仍为旧状态库")
 
-    def _done(self, target, replayed):
+    def _done(self, target, replayed, snapshots=0):
         with self.lock:
             self.state["status"] = "done"
             self.state["phase"] = "done"
             self.state["replayed"] = replayed
+            self.state["snapshots_transferred"] = snapshots
             self.state["message"] = (
                 f"已切换到{DB_REGISTRY[target]['label']}，"
-                f"迁移 {replayed} 条请求记录，旧请求号全部有效")
+                f"迁移 {replayed} 条 WAL 条目"
+                + (f"与 {snapshots} 个未关读快照" if snapshots else "")
+                + "，旧请求号/批事务/快照全部有效")
             self.state["finished_at"] = time.time()
             self.state["elapsed_ms"] = int(
                 (self.state["finished_at"] - self.state["started_at"]) * 1000)
-        self._log(f"换库完成：活动库 -> {target}，迁移条目 {replayed}")
+        self._log(f"换库完成：活动库 -> {target}，WAL 条目 {replayed}，"
+                  f"读快照 {snapshots}")
 
     def _set_phase(self, phase, message=None, **kw):
         with self.lock:
@@ -248,9 +291,79 @@ class SwitchController:
                 self.state["message"] = message
             self.state.update(kw)
 
+    def _replay_pages(self, old, new, last_seq, PAGE, in_gate=False):
+        """
+        从 old 拉取 seq>last_seq 的 journal 页并逐条重放到 new。
+        返回 (last_seq, replayed_delta)；取消时返回 None。
+        """
+        replayed = 0
+        while not self.cancel_event.is_set():
+            try:
+                _, page = http_json(
+                    "GET",
+                    f"{old}/api/journal?after={last_seq}&limit={PAGE}",
+                    timeout=15)
+                entries = page.get("entries", [])
+            except Exception as exc:
+                # 单页失败可重试一轮；连续失败则判定换库失败留旧库
+                self._log(f"拉取 journal 页失败，稍后重试：{exc}")
+                time.sleep(0.2)
+                try:
+                    _, page = http_json(
+                        "GET",
+                        f"{old}/api/journal?after={last_seq}&limit={PAGE}",
+                        timeout=15)
+                    entries = page.get("entries", [])
+                except Exception as exc2:
+                    raise RuntimeError(f"拉取旧库 journal 失败：{exc2}")
+
+            for e in entries:
+                if self.cancel_event.is_set():
+                    return None
+                rid = (e.get("request") or {}).get("request_id")
+                rst, rresp = replay_journal_entry(new, e)
+                # 重放结果必须是“已处理”（2xx/4xx 都是引擎回执；
+                # 只有 5xx/连接问题才算迁移故障）
+                if rst >= 500 or (isinstance(rresp, dict)
+                                  and (rresp.get("error") or {})
+                                  .get("code") == "INTERNAL"):
+                    raise RuntimeError(
+                        f"重放请求 {rid} 失败 status={rst} resp={str(rresp)[:200]}")
+                last_seq = int(e["seq"])
+                replayed += 1
+                with self.lock:
+                    self.state["replayed"] = self.state.get("replayed", 0) + 1
+            if len(entries) < PAGE:
+                return last_seq, replayed
+        return None
+
+    def _transfer_snapshots(self, old, new):
+        """把旧库当前未关读快照（含定格视图）原样导入新库。"""
+        try:
+            st, resp = http_json(
+                "GET", f"{old}/api/snapshots?include_view=1", timeout=15)
+            if st != 200 or not isinstance(resp, dict):
+                raise RuntimeError(f"快照列表 status={st}")
+            snaps = resp.get("snapshots", [])
+            # 列表接口带 include_view 时每项含 view；防御性过滤
+            snaps = [s for s in snaps if isinstance(s, dict) and s.get("view")]
+            if not snaps:
+                return 0
+            rst, imp = http_json(
+                "POST", f"{new}/api/admin/snapshots/import",
+                body={"snapshots": snaps}, timeout=20)
+            if rst != 200 or not (isinstance(imp, dict) and imp.get("ok")):
+                raise RuntimeError(f"快照导入返回 {rst}: {str(imp)[:200]}")
+            n = int(imp.get("imported", len(snaps)))
+            self._log(f"已迁移 {n} 个未关读快照到新库（快照号与定格视图保持）")
+            return n
+        except Exception as exc:
+            raise RuntimeError(f"迁移未关读快照失败：{exc}")
+
     def _run(self, target):
         old = DB_REGISTRY["old"]["url"]
         new = DB_REGISTRY[target]["url"]
+        snapshots_done = 0
         try:
             # 1) 预检：新库必须可达（旧库是当前活动库，也确认一下）
             self._set_phase("checking", "正在探测新旧状态库…")
@@ -284,6 +397,32 @@ class SwitchController:
                 self._fail(f"初始化新库失败：{exc}")
                 return
 
+            # 2.5) 若旧库打过检查点（WAL 已截断），先把检查点基线恢复进新库，
+            #      之后只重放 checkpoint_seq 之后的 WAL 条目。
+            last_seq = 0
+            base_seq = 0
+            try:
+                st, cp = http_json("GET",
+                                   f"{old}/api/admin/checkpoint/state", timeout=10)
+                if st == 200 and isinstance(cp, dict) and cp.get("has_checkpoint") \
+                        and isinstance(cp.get("state"), dict):
+                    base_seq = int(cp.get("checkpoint_seq")
+                                   or cp["state"].get("seq") or 0)
+                    rst, _r = http_json(
+                        "POST", f"{new}/api/admin/restore",
+                        body={"state": cp["state"], "checkpoint_seq": base_seq},
+                        timeout=30)
+                    if rst != 200:
+                        raise RuntimeError(f"restore 返回 {rst}")
+                    last_seq = base_seq
+                    with self.lock:
+                        self.state["base_seq"] = base_seq
+                    self._log(f"旧库检查点基线 seq={base_seq} 已恢复到新库，"
+                              f"仅重放其后的 WAL")
+            except Exception as exc:
+                self._fail(f"恢复旧库检查点基线失败：{exc}")
+                return
+
             # 3) 分页追旧库 journal，用原请求体重放到新库
             self._set_phase("replaying", "正在迁移历史请求与卷状态…",
                             replayed=0)
@@ -296,94 +435,38 @@ class SwitchController:
                 self._fail(f"读取旧库 journal 元数据失败：{exc}")
                 return
 
-            last_seq = 0
-            replayed = 0
             PAGE = 300
-            while not self.cancel_event.is_set():
-                try:
-                    _, page = http_json(
-                        "GET",
-                        f"{old}/api/journal?after={last_seq}&limit={PAGE}",
-                        timeout=15)
-                    entries = page.get("entries", [])
-                except Exception as exc:
-                    # 单页失败可重试一轮；连续失败则判定换库失败留旧库
-                    self._log(f"拉取 journal 页失败，稍后重试：{exc}")
-                    time.sleep(0.2)
-                    try:
-                        _, page = http_json(
-                            "GET",
-                            f"{old}/api/journal?after={last_seq}&limit={PAGE}",
-                            timeout=15)
-                        entries = page.get("entries", [])
-                    except Exception as exc2:
-                        self._fail(f"拉取旧库 journal 失败：{exc2}")
-                        return
-
-                for e in entries:
-                    if self.cancel_event.is_set():
-                        break
-                    body = e["request"]
-                    rid = body.get("request_id")
-                    try:
-                        # 重放使用原始 request_id：新库幂等，重复重放也安全
-                        rst, rresp = http_json(
-                            "POST", f"{new}/api/write", body=body, timeout=20)
-                        # 重放结果必须是“已处理”（2xx/4xx 都是引擎回执；
-                        # 只有 5xx/连接问题才算迁移故障）
-                        if rst >= 500 or (isinstance(rresp, dict)
-                                          and rresp.get("error", {})
-                                          .get("code") == "INTERNAL"):
-                            raise RuntimeError(
-                                f"重放请求 {rid} 失败 status={rst}")
-                    except Exception as exc:
-                        self._fail(f"重放历史请求 {rid} 到新库失败：{exc}")
-                        return
-                    last_seq = int(e["seq"])
-                    replayed += 1
-                    with self.lock:
-                        self.state["replayed"] = replayed
-
-                if self.cancel_event.is_set():
-                    self._cancel_done()
-                    return
-
-                if len(entries) < PAGE:
-                    # 当前积压已排空，进入写闸门做最终追平与切换
-                    break
-                # 仍有整页积压，立即继续下一页
+            try:
+                outcome = self._replay_pages(old, new, last_seq, PAGE)
+                if outcome is None:
+                    self._cancel_done(); return
+                last_seq, _delta = outcome
+            except Exception as exc:
+                self._fail(str(exc))
+                return
 
             if self.cancel_event.is_set():
                 self._cancel_done()
                 return
 
-            # 4) 写闸门：阻塞新的写分发，最后排空 -> 指纹比对 -> 切指针
+            # 4) 写闸门：阻塞新的写分发，最后排空 -> 迁移快照 -> 指纹比对 -> 切指针
             self._set_phase("cutover", "正在无中断切换活动库（最后追平）…")
             with WRITE_GATE:
                 if self.cancel_event.is_set():
                     self._cancel_done()
                     return
                 try:
-                    while True:
-                        _, page = http_json(
-                            "GET",
-                            f"{old}/api/journal?after={last_seq}&limit={PAGE}",
-                            timeout=15)
-                        entries = page.get("entries", [])
-                        for e in entries:
-                            body = e["request"]
-                            rst, rresp = http_json(
-                                "POST", f"{new}/api/write", body=body,
-                                timeout=20)
-                            if rst >= 500:
-                                raise RuntimeError(
-                                    f"最终追平重放失败 status={rst}")
-                            last_seq = int(e["seq"])
-                            replayed += 1
-                            with self.lock:
-                                self.state["replayed"] = replayed
-                        if len(entries) < PAGE:
-                            break
+                    outcome = self._replay_pages(old, new, last_seq, PAGE, in_gate=True)
+                    if outcome is None:
+                        self._cancel_done()
+                        return
+                    last_seq, _delta = outcome
+
+                    # 迁移旧库当前未关读快照（定格视图自包含，新库导入后
+                    # 同一快照号仍可按游标读、可关闭）
+                    snapshots_done = self._transfer_snapshots(old, new)
+                    with self.lock:
+                        self.state["snapshots_transferred"] = snapshots_done
 
                     # 一致性指纹比对：旧库 vs 新库
                     _, old_snap_resp = http_json(
@@ -403,7 +486,8 @@ class SwitchController:
                     self._fail(f"最终切换阶段出错：{exc}")
                     return
 
-            self._done(target, replayed)
+            replayed_total = self.snapshot().get("replayed", 0)
+            self._done(target, replayed_total, snapshots_done)
         except Exception as exc:  # 兜底
             self._fail(f"未预期异常：{exc}")
 
@@ -412,8 +496,99 @@ SWITCH = SwitchController()
 
 
 # --------------------------------------------------------------------------- #
-# 核对：活动库状态 vs 压测确认回执
+# 核对：活动库状态 vs 压测确认回执（含批事务）
 # --------------------------------------------------------------------------- #
+
+def _reconcile_batch_record(rec, requests_map, result, counts):
+    """核对一条压测批事务记录，返回计入的匹配数。"""
+    kind = rec.get("kind", "batch")
+    rid = rec.get("rid")
+    db_rec = requests_map.get(rid)
+
+    if kind == "batch_conflict":
+        counts["batch_conflict_probes"] += 1
+        resp = rec.get("resp") or {}
+        code = (resp.get("error") or {}).get("code")
+        if rec.get("status") == 409 and code == "REQUEST_CONFLICT":
+            counts["batch_conflict_ok"] += 1
+        else:
+            result["mismatches"].append({
+                "type": "batch_conflict_unexpected", "rid": rid,
+                "detail": f"批改参探测应得 REQUEST_CONFLICT，实际 "
+                          f"status={rec.get('status')} code={code}"})
+        if db_rec is None:
+            result["mismatches"].append({
+                "type": "batch_conflict_rid_missing", "rid": rid})
+        else:
+            probe_fp = fingerprint(rec.get("req") or {})
+            if db_rec["fp"] == probe_fp:
+                result["mismatches"].append({
+                    "type": "batch_conflict_fp_same", "rid": rid,
+                    "detail": "批改参探测指纹竟与库内首参一致"})
+        return 0
+
+    if kind == "batch_resend":
+        counts["batch_resend_sent"] += 1
+        if db_rec is None:
+            result["mismatches"].append({
+                "type": "batch_resend_missing_in_db", "rid": rid,
+                "detail": "批重送的批请求号在活动库请求日志中不存在"})
+            return 0
+        req_fp = fingerprint(rec.get("req") or {})
+        if db_rec.get("fp") != req_fp:
+            result["mismatches"].append({
+                "type": "batch_fp_mismatch", "rid": rid,
+                "detail": "批重送参数指纹与库内首参不一致"})
+            return 0
+        if db_rec.get("status") != rec.get("status") or \
+                db_rec.get("body") != rec.get("resp"):
+            result["mismatches"].append({
+                "type": "batch_receipt_mismatch", "rid": rid,
+                "detail": "批重送回执与库内首次批回执不一致"})
+            return 0
+        counts["batch_resend_matched"] += 1
+        counts["batch_matched"] += 1
+        return 1
+
+    # kind == "batch"：成功批必须在库内且回执逐字段一致；
+    # 原子失败批不落库（整批回滚），只需校验错误信封带步号与原因。
+    if rec.get("status") == 200 and isinstance(rec.get("resp"), dict) \
+            and rec["resp"].get("ok"):
+        counts["batch_records"] += 1
+        if db_rec is None:
+            result["mismatches"].append({
+                "type": "batch_missing_in_db", "rid": rid,
+                "detail": "压测已确认成功的批事务在活动库请求日志中不存在"})
+            return 0
+        req_fp = fingerprint(rec.get("req") or {})
+        if db_rec.get("fp") != req_fp:
+            result["mismatches"].append({
+                "type": "batch_fp_mismatch", "rid": rid,
+                "detail": "批事务请求参数指纹与库内首参不一致"})
+            return 0
+        if db_rec.get("status") != rec.get("status") or \
+                db_rec.get("body") != rec.get("resp"):
+            result["mismatches"].append({
+                "type": "batch_receipt_mismatch", "rid": rid,
+                "detail": "库内批回执与压测确认批回执不一致",
+                "db_status": db_rec.get("status"),
+                "client_status": rec.get("status")})
+            return 0
+        counts["batch_matched"] += 1
+        return 1
+
+    # 原子失败批：HTTP 4xx，整批未生效；校验“步号 + 原因”齐备
+    counts["batch_rejects"] += 1
+    resp = rec.get("resp") or {}
+    err = resp.get("error") or {}
+    step = resp.get("step")
+    if not isinstance(step, int) or step < 1 or not err.get("code"):
+        result["mismatches"].append({
+            "type": "batch_reject_shape_bad", "rid": rid,
+            "detail": "失败批回执必须包含 1 起的步号 step 与 error.code",
+            "resp": resp})
+    return 0
+
 
 def run_verify():
     active = get_active()
@@ -459,6 +634,11 @@ def run_verify():
     worker_exceptions = 0
     skipped_records = 0
     seen_rids = set()
+    batch_counts = {
+        "batch_records": 0, "batch_matched": 0, "batch_rejects": 0,
+        "batch_resend_sent": 0, "batch_resend_matched": 0,
+        "batch_conflict_probes": 0, "batch_conflict_ok": 0,
+    }
 
     for rec in records:
         kind = rec.get("kind", "op")
@@ -468,7 +648,15 @@ def run_verify():
             if kind == "worker_exception":
                 worker_exceptions += 1
             continue
+
         rid = rec.get("rid")
+        if kind in ("batch", "batch_resend", "batch_conflict"):
+            if rid:
+                seen_rids.add(rid)
+            matched += _reconcile_batch_record(
+                rec, requests_map, result, batch_counts)
+            continue
+
         seen_rids.add(rid)
         db_rec = requests_map.get(rid)
 
@@ -534,6 +722,11 @@ def run_verify():
         result["mismatches"].append({
             "type": "stress_resend_mismatch",
             "detail": f"压测端自检发现 {resend_bad} 次重送回执与原回执不同"})
+    batch_resend_bad = int(stats.get("batch_resend_mismatch", 0) or 0)
+    if batch_resend_bad:
+        result["mismatches"].append({
+            "type": "stress_batch_resend_mismatch",
+            "detail": f"压测端自检发现 {batch_resend_bad} 次批重送回执不一致"})
 
     # ---- 容量 / 卷号不变量（独立重算，不信任引擎记账） -------------------- #
     pools_cfg = snap.get("pools", {})
@@ -602,6 +795,13 @@ def run_verify():
         "stress_resend_mismatch": resend_bad,
         "stress_worker_exceptions": worker_exceptions,
         "skipped_aux_records": skipped_records,
+        **batch_counts,
+        "stress_batch_sent": int(stats.get("batch_sent", 0) or 0),
+        "stress_batch_ok": int(stats.get("batch_ok", 0) or 0),
+        "stress_batch_reject": int(stats.get("batch_reject", 0) or 0),
+        "stress_batch_resend_mismatch": batch_resend_bad,
+        "stress_batch_conflict_ok": int(stats.get("batch_conflict_expected", 0) or 0),
+        "stress_batch_conflict_probes": int(stats.get("batch_conflict_probes", 0) or 0),
     }
     result["ok"] = not result["mismatches"]
     return result
@@ -673,6 +873,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 self.proxy_active_get("/api/state")
                 return
+            if path in ("/api/admin/wal", "/api/wal",
+                        "/api/admin/checkpoint", "/api/checkpoint"):
+                self.proxy_active_get(self.path)
+                return
+            if path == "/api/snapshots" or path.startswith("/api/snapshots/") \
+                    or path == "/api/snapshot" or path.startswith("/api/snapshot/") \
+                    or path == "/api/read-snapshots" \
+                    or path.startswith("/api/read-snapshots/") \
+                    or path == "/api/read-snapshot" \
+                    or path.startswith("/api/read-snapshot/"):
+                self.proxy_active_get(self.path)  # 快照游标分页，保留 query
+                return
             if path == "/api/verify":
                 try:
                     self.send_json(200, run_verify())
@@ -705,7 +917,24 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/api/write":
-                self.handle_write_proxy()
+                self.handle_gated_write_proxy()
+                return
+            if path == "/api/batch" or path == "/api/batch/write" \
+                    or path == "/api/transactions":
+                self.handle_gated_write_proxy()
+                return
+            if path in ("/api/snapshots/open", "/api/snapshot/open",
+                        "/api/read-snapshots/open", "/api/read-snapshot/open",
+                        "/api/snapshots", "/api/snapshot",
+                        "/api/read-snapshots", "/api/read-snapshot") \
+                    or self._is_snapshot_close(path):
+                # 打开/关闭快照会改变库内快照登记，同样经过写闸门，
+                # 保证换库 cutover 与快照迁移之间边界清晰
+                self.handle_gated_write_proxy()
+                return
+            if path in ("/api/admin/checkpoint", "/api/checkpoint"):
+                # 检查点在状态库内持 LOCK 原子执行；经闸门与最终切换串行
+                self.handle_gated_write_proxy()
                 return
             if path == "/api/switch/start":
                 raw = self.read_body()
@@ -736,6 +965,35 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        try:
+            if self._is_snapshot_close(path):
+                # DELETE /api/snapshots/<id> 也关闭快照：转发为状态库同路径 DELETE
+                self.handle_gated_write_proxy(method="DELETE")
+                return
+            self.send_json(404, {"ok": False, "error": {
+                "code": "NOT_FOUND", "message": path}})
+        except Exception as exc:
+            try:
+                self.send_json(500, {"ok": False, "error": {
+                    "code": "INTERNAL", "message": str(exc)}})
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_snapshot_close(path):
+        for prefix in ("/api/snapshots/", "/api/snapshot/",
+                       "/api/read-snapshots/", "/api/read-snapshot/"):
+            if path.startswith(prefix):
+                rest = path[len(prefix):].strip("/")
+                parts = rest.split("/")
+                if len(parts) == 1 and parts[0].isdigit():
+                    return True
+                if len(parts) == 2 and parts[0].isdigit() and parts[1] == "close":
+                    return True
+        return False
+
     # -- 业务处理 ----------------------------------------------------------- #
     def handle_status(self):
         active = get_active()
@@ -752,17 +1010,20 @@ class Handler(BaseHTTPRequestHandler):
                 if reachable:
                     record_latency(name, latency)
                     info = {"seq": h.get("seq"), "volumes": h.get("volumes"),
-                            "requests": h.get("requests")}
+                            "requests": h.get("requests"),
+                            "checkpoint_seq": h.get("checkpoint_seq"),
+                            "open_snapshots": h.get("open_snapshots")}
             except Exception as exc:
                 latency = round((time.time() - t0) * 1000, 2)
                 info = {"error": str(exc)}
             with LATENCY_LOCK:
                 ema = LATENCY.get(name)
+            wal = fetch_wal_stats(meta["url"])
             dbs[name] = {
                 "url": meta["url"], "label": meta["label"],
                 "container": meta["container"], "reachable": reachable,
                 "latency_ms": ema if ema is not None else latency,
-                "probe_ms": latency, **info,
+                "probe_ms": latency, **info, "wal": wal,
             }
         # 活动库池摘要
         pools = None
@@ -789,7 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
         url = DB_REGISTRY[active]["url"] + full_path
         t0 = time.time()
         try:
-            status, text = http_request("GET", url, timeout=15)
+            status, text = http_request("GET", url, timeout=20)
             record_latency(active, (time.time() - t0) * 1000)
             data = text.encode("utf-8")
             self.send_response(status)
@@ -803,27 +1064,32 @@ class Handler(BaseHTTPRequestHandler):
                 "code": "ACTIVE_DB_UNREACHABLE",
                 "message": f"活动库 {DB_REGISTRY[active]['label']} 不可达: {exc}"}})
 
-    def handle_write_proxy(self):
-        raw = self.read_body()
-        # 写闸门：所有写分发串行经过；换库最终切换也持有同一把锁，
-        # 因此切换瞬间不会有写落在旧库最后追平之后，也不会向客户端报错。
+    def handle_gated_write_proxy(self, method="POST"):
+        """
+        写/管理类请求统一经写闸门转发到活动库的【同路径】。
+        写闸门：所有写分发串行经过；换库最终切换也持有同一把锁，
+        因此切换瞬间不会有写落在旧库最后追平之后，也不会向客户端报错。
+        批事务、快照打开/关闭、检查点同样过闸，保证 cutover 边界清晰。
+        """
+        raw = self.read_body() if method == "POST" else b""
+        path = urlparse(self.path).path
         with WRITE_GATE:
             active = get_active()
-            url = DB_REGISTRY[active]["url"] + "/api/write"
+            url = DB_REGISTRY[active]["url"] + path
             t0 = time.time()
             try:
                 status, text = http_request(
-                    "POST", url, body=raw,
+                    method, url, body=(raw if method == "POST" else None),
                     headers={"Content-Type":
                              self.headers.get("Content-Type",
                                               "application/json")},
-                    timeout=30)
+                    timeout=60)
                 record_latency(active, (time.time() - t0) * 1000)
             except Exception as exc:
                 self.send_json(502, {"ok": False, "error": {
                     "code": "ACTIVE_DB_UNREACHABLE",
                     "message": f"活动库 {DB_REGISTRY[active]['label']} "
-                               f"写入失败: {exc}"}})
+                               f"请求失败: {exc}"}})
                 return
         data = text.encode("utf-8")
         self.send_response(status)

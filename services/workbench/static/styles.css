@@ -54,7 +54,7 @@ h3 { font-size: 14px; margin: 0 0 8px; color: var(--cyan); }
 
 .layout { max-width: 1440px; margin: 0 auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 18px; }
 
-.cards { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(196px, 1fr)); gap: 12px; }
 .card {
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 14px 16px; box-shadow: var(--shadow);
@@ -219,4 +219,70 @@ details.detail pre { max-height: 160px; overflow: auto; background: #0a1120; pad
   .cards { grid-template-columns: repeat(2, 1fr); }
   .topbar { flex-direction: column; align-items: flex-start; }
   .layout { padding: 14px; }
+}
+
+/* ---------------- 多卷批事务 ---------------- */
+.batch-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.batch-id-label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.mini-input, .sel {
+  background: var(--bg-soft); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 10px; font-size: 13px; font-family: inherit;
+}
+.mini-input:focus, .sel:focus, .json-editor:focus { outline: 2px solid rgba(59,133,246,.5); border-color: var(--primary); }
+.sel { cursor: pointer; }
+.batch-steps { display: flex; flex-direction: column; gap: 10px; }
+.batch-row { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.batch-row-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.batch-step-no {
+  font-weight: 800; color: #fde68a; font-family: ui-monospace, Menlo, Consolas, monospace;
+  background: rgba(245,158,11,.14); border: 1px solid #b45309; border-radius: 7px;
+  padding: 2px 9px; font-size: 12.5px;
+}
+.batch-row-fields { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+.bf-field { display: flex; flex-direction: column; gap: 3px; }
+.bf-label { font-size: 11px; color: var(--muted); }
+.bf-field .bf-input { width: 120px; }
+.bf-field .bf-input:disabled { opacity: .45; }
+.bf-ref { max-width: 190px; font-size: 12px; padding: 6px 8px; }
+.batch-json-wrap { margin-top: 12px; }
+.json-editor {
+  width: 100%; min-height: 170px; resize: vertical; background: #0a1120; color: #a9c6ff;
+  border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px;
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.batch-result { margin-top: 12px; }
+.batch-pending { color: var(--muted); font-size: 13px; border: 1px dashed var(--line); border-radius: 10px; padding: 14px; }
+.batch-ok { border: 1px solid #15803d; background: rgba(34,197,94,.08); border-radius: 10px; padding: 14px; }
+.batch-bad { border: 1px solid #b91c1c; background: rgba(239,68,68,.08); border-radius: 10px; padding: 14px; }
+.batch-result-title { font-size: 14.5px; font-weight: 700; margin-bottom: 8px; }
+.batch-ok .batch-result-title { color: #86efac; }
+.batch-bad .batch-result-title { color: #fca5a5; }
+.batch-err-line { font-size: 13px; margin-bottom: 6px; }
+.batch-err-line code { color: #fca5a5; }
+.batch-receipts { margin: 0 0 8px; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.batch-receipts li { font-size: 12.5px; background: rgba(10,17,32,.5); border: 1px solid var(--line); border-radius: 7px; padding: 5px 10px; }
+.batch-step-tag {
+  display: inline-block; min-width: 34px; font-weight: 800; color: #fde68a;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.batch-result details.detail pre { max-height: 260px; }
+
+/* ---------------- WAL / 快照 ---------------- */
+.wal-stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 12px; }
+.wal-cell { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; text-align: center; }
+.wal-cell .n { font-size: 19px; font-weight: 800; color: var(--cyan); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.wal-cell .k { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.wal-empty { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; text-align: left; }
+.snap-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+.snap-controls label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.snap-table { min-width: 760px; }
+.snap-table .tag { font-size: 11px; }
+
+@media (max-width: 1180px) {
+  .wal-stats { grid-template-columns: repeat(2, 1fr); }
+}
+@media (max-width: 640px) {
+  .wal-stats { grid-template-columns: repeat(2, 1fr); }
+  .bf-field .bf-input { width: 100px; }
+  .bf-ref { max-width: 150px; }
 }

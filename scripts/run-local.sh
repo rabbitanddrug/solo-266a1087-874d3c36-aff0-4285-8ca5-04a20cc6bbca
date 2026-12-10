@@ -64,6 +64,7 @@ export STRESS_REPORT_URL="http://127.0.0.1:$STRESS_PORT"
 export NEW_DB_URL="http://127.0.0.1:$NEW_PORT"
 export OLD_DB_URL="http://127.0.0.1:$OLD_PORT"
 export OLD_PIDFILE="$RUN_DIR/old.pid"
+export NEW_PIDFILE="$RUN_DIR/new.pid"
 
 python3 -u "$ROOT/scripts/e2e_check.py"
 

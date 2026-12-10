@@ -38,6 +38,8 @@ export STRESS_REPORT_URL="${STRESS_REPORT_URL:-http://127.0.0.1:${STRESS_PORT}}"
 export NEW_DB_URL="${NEW_DB_URL:-http://127.0.0.1:${NEW_PORT}}"
 export OLD_DB_URL="${OLD_DB_URL:-http://127.0.0.1:${OLD_PORT}}"
 export STOP_OLD_COMMAND="${STOP_OLD_COMMAND:-$COMPOSE -f $ROOT/docker-compose.yml stop old-db}"
+# 验收驱动在检查点截断后重启 new-db 容器，验证 checkpoint 基线恢复与编号续增
+export RESTART_NEW_COMMAND="${RESTART_NEW_COMMAND:-$COMPOSE -f $ROOT/docker-compose.yml restart new-db}"
 
 echo "==> [3/5] 执行 E2E 驱动（含换库与停旧库）"
 python3 "$ROOT/scripts/e2e_check.py"
